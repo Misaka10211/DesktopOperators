@@ -1,0 +1,28 @@
+dependencies:
+  lvgl/lvgl:
+    matches:
+    - if: $CONFIG{ESP_EFC_LVGL_WIDGET} == True
+    public: true
+    version: '>=9,<10'
+description: 'EFC - Emote Frame Codec: a lossless, tile-based, palette-aware inter/intra
+  codec for short looping emote clips.'
+issues: https://github.com/espressif/esp-adf/issues
+repository: git://github.com/espressif/esp-adf-libs.git
+repository_info:
+  commit_sha: 84a8c3d477e5959b3392c65126e41ed0dcedea27
+  path: esp_efc_codec
+tags:
+- multimedia
+- animation
+- emote
+- lvgl
+- display
+targets:
+- esp32
+- esp32s3
+- esp32p4
+- esp32c3
+- esp32c6
+- esp32s31
+url: https://github.com/espressif/esp-adf-libs/tree/master/esp_efc_codec
+version: 1.1.0

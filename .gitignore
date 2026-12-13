@@ -1,0 +1,25 @@
+# ESP-IDF 构建产物
+build/
+build-5.5/
+*.bin
+*.elf
+*.map
+
+# 组件管理器生成物（由 sdkconfig/依赖声明自动拉取）
+managed_components/
+dependencies.lock
+
+# idf.py 生成的配置（真正的配置源是 sdkconfig.defaults）
+sdkconfig
+sdkconfig.old
+
+# 编辑器 / 系统
+.vscode/ipc/
+.vscode/*.log
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# 日志
+*.log

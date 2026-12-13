@@ -1,0 +1,448 @@
+/**
+ * @file player.c
+ * @brief EFC 播放 + 动作/角色轮换状态机
+ */
+#include "player.h"
+#include "board_config.h"
+#include "display.h"
+
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "driver/gpio.h"
+#include "esp_random.h"
+#include "esp_timer.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_efc_codec.h"
+
+static const char *TAG = "player";
+
+#define BG_COLOR  0x0000
+
+typedef struct {
+    library_t *lib;
+    int        char_idx;
+
+    /* 当前角色的动作顺序（0..n-1 的一个排列） */
+    int order[LIB_MAX_ACTIONS];
+    int order_len;
+    int order_pos;
+    int groups;
+
+    /* 当前片段 */
+    uint8_t            *blob;
+    size_t              blob_len;
+    esp_efc_dec_handle_t dec;
+    esp_efc_dec_info_t  info;
+    uint8_t            *fb;        /* 解码器输出（含 alpha 时为 RGB565A8），只读 */
+    size_t              fb_len;
+    uint16_t           *out;       /* 送屏缓冲（合成/翻转都在这上面做） */
+    size_t              out_len;
+    bool                has_key;
+    int16_t             x, y;
+} player_t;
+
+static player_t s_p;
+static bool     s_backlight_on = true;
+
+/* ---------------- 按键 ---------------- */
+static int     s_btn_last = 1;
+static int     s_btn_stable = 1;
+static int64_t s_btn_change_us;
+static bool    s_btn_armed;
+
+static void button_init(void)
+{
+    gpio_config_t io = {
+        .pin_bit_mask = 1ULL << PIN_BUTTON,
+        .mode         = GPIO_MODE_INPUT,
+        .pull_up_en   = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type    = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&io);
+    s_btn_last = s_btn_stable = gpio_get_level(PIN_BUTTON);
+    s_btn_change_us = esp_timer_get_time();
+    /* 开机时如果还按着（用于选模式的同一次按下），必须先松开才认新的一次按下 */
+    s_btn_armed = (s_btn_stable == 1);
+}
+
+/* 按键事件 */
+typedef enum {
+    BTN_NONE = 0,
+    BTN_SHORT,     /* 短按：切换角色 */
+    BTN_LONG,      /* 长按（>=800ms）：开关背光 */
+} btn_event_t;
+
+#define BTN_LONG_US  (800 * 1000)
+
+static int64_t s_btn_press_us;
+static bool    s_btn_long_fired;
+
+static btn_event_t button_event(void)
+{
+    const int64_t now = esp_timer_get_time();
+    int lvl = gpio_get_level(PIN_BUTTON);
+
+    if (lvl != s_btn_last) {
+        s_btn_last = lvl;
+        s_btn_change_us = now;
+        return BTN_NONE;
+    }
+    if (now - s_btn_change_us < 30000) {   /* 30 ms 去抖 */
+        return BTN_NONE;
+    }
+
+    btn_event_t ev = BTN_NONE;
+
+    if (lvl != s_btn_stable) {
+        s_btn_stable = lvl;
+        if (lvl == 1) {                     /* 松开 */
+            if (s_btn_armed && !s_btn_long_fired) {
+                ev = BTN_SHORT;
+            }
+            s_btn_armed = true;
+            s_btn_long_fired = false;
+        } else if (s_btn_armed) {           /* 按下沿 */
+            s_btn_press_us = now;
+            s_btn_long_fired = false;
+        }
+    }
+
+    /* 按住不放、超过阈值时立刻触发一次长按（不等松开） */
+    if (s_btn_stable == 0 && s_btn_armed && !s_btn_long_fired &&
+        (now - s_btn_press_us) >= BTN_LONG_US) {
+        s_btn_long_fired = true;
+        ev = BTN_LONG;
+    }
+    return ev;
+}
+
+/* ---------------- 片段加载/释放 ---------------- */
+static void unload_clip(void)
+{
+    if (s_p.dec) {
+        esp_efc_dec_close(s_p.dec);
+        s_p.dec = NULL;
+    }
+    if (s_p.blob) {
+        free(s_p.blob);
+        s_p.blob = NULL;
+        s_p.blob_len = 0;
+    }
+    if (s_p.fb) {
+        free(s_p.fb);
+        s_p.fb = NULL;
+        s_p.fb_len = 0;
+    }
+    if (s_p.out) {
+        free(s_p.out);
+        s_p.out = NULL;
+        s_p.out_len = 0;
+    }
+    s_p.has_key = false;
+}
+
+static bool load_clip(const char *path)
+{
+    unload_clip();
+
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        ESP_LOGE(TAG, "open '%s' failed", path);
+        return false;
+    }
+    fseek(f, 0, SEEK_END);
+    long len = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (len <= 0) {
+        fclose(f);
+        ESP_LOGE(TAG, "'%s' is empty", path);
+        return false;
+    }
+
+    uint8_t *blob = heap_caps_malloc(len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!blob) {
+        blob = malloc(len);
+    }
+    if (!blob) {
+        fclose(f);
+        ESP_LOGE(TAG, "no memory for %ld bytes", len);
+        return false;
+    }
+    size_t rd = fread(blob, 1, len, f);
+    fclose(f);
+    if (rd != (size_t)len) {
+        ESP_LOGE(TAG, "short read %u/%ld", (unsigned)rd, len);
+        free(blob);
+        return false;
+    }
+
+    esp_efc_dec_handle_t dec = NULL;
+    esp_efc_err_t err = esp_efc_dec_open(blob, (size_t)len, &dec);
+    if (err != ESP_EFC_OK) {
+        ESP_LOGE(TAG, "dec_open '%s' failed: %d (PRED 编码？用 gif2efc.cmd 重编)", path, (int)err);
+        free(blob);
+        return false;
+    }
+
+    esp_efc_dec_info_t info;
+    esp_efc_dec_get_info(dec, &info);
+
+    if (info.width <= 0 || info.height <= 0 ||
+        info.width > LCD_H_RES || info.height > LCD_V_RES) {
+        ESP_LOGE(TAG, "clip %dx%d does not fit %dx%d screen, skip",
+                 info.width, info.height, LCD_H_RES, LCD_V_RES);
+        esp_efc_dec_close(dec);
+        free(blob);
+        return false;
+    }
+
+    const size_t pixels = (size_t)info.width * info.height;
+    uint8_t *fb = heap_caps_malloc(pixels * 2, MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+    if (!fb) {
+        fb = heap_caps_malloc(pixels * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+    if (!fb) {
+        fb = malloc(pixels * 2);
+    }
+    if (!fb) {
+        ESP_LOGE(TAG, "no memory for framebuffer");
+        esp_efc_dec_close(dec);
+        free(blob);
+        return false;
+    }
+    memset(fb, 0, pixels * 2);
+
+    /* 先解一帧，让 color_key_index 生效 */
+    if (esp_efc_dec_frame(dec, 0, (uint16_t *)fb) != ESP_EFC_OK) {
+        ESP_LOGE(TAG, "decode frame 0 failed");
+        free(fb);
+        esp_efc_dec_close(dec);
+        free(blob);
+        return false;
+    }
+    esp_efc_dec_get_info(dec, &info);
+
+    bool has_key = (info.color_key_index >= 0);
+    if (has_key) {
+        free(fb);
+        fb = heap_caps_malloc(pixels * 3, MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+        if (!fb) {
+            fb = heap_caps_malloc(pixels * 3, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        }
+        if (!fb) {
+            fb = malloc(pixels * 3);
+        }
+        if (!fb) {
+            ESP_LOGE(TAG, "no memory for RGB565A8 buffer");
+            esp_efc_dec_close(dec);
+            free(blob);
+            return false;
+        }
+    }
+
+    /* 送屏缓冲：解码器的 fb 是持久帧缓冲（未变化的块不会重写），
+     * 所以绝对不能就地翻转/改色，必须合成到独立缓冲再送。 */
+    uint16_t *out = heap_caps_malloc(pixels * 2, MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+    if (!out) {
+        out = heap_caps_malloc(pixels * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+    if (!out) {
+        out = malloc(pixels * 2);
+    }
+    if (!out) {
+        ESP_LOGE(TAG, "no memory for output buffer");
+        esp_efc_dec_close(dec);
+        free(blob);
+        free(fb);
+        return false;
+    }
+
+    s_p.blob = blob;
+    s_p.blob_len = (size_t)len;
+    s_p.dec = dec;
+    s_p.info = info;
+    s_p.fb = fb;
+    s_p.fb_len = pixels * (has_key ? 3 : 2);
+    s_p.out = out;
+    s_p.out_len = pixels * 2;
+    s_p.has_key = has_key;
+
+    s_p.x = (LCD_H_RES - info.width) / 2;
+    /* 逻辑上始终底部对齐；上下翻转由 display 层统一处理 */
+    s_p.y = LCD_V_RES - info.height;
+    if (s_p.x < 0) {
+        s_p.x = 0;
+    }
+    if (s_p.y < 0) {
+        s_p.y = 0;
+    }
+
+    ESP_LOGI(TAG, "clip %s: %dx%d, %d frames, key=%s, at (%d,%d)",
+             path, info.width, info.height, info.frame_count,
+             has_key ? "yes" : "no", s_p.x, s_p.y);
+    return true;
+}
+
+/* ---------------- 动作顺序 ---------------- */
+static void shuffle_actions(player_t *p)
+{
+    const lib_char_t *c = &p->lib->chars[p->char_idx];
+    p->order_len = c->n_actions;
+    for (int i = 0; i < p->order_len; i++) {
+        p->order[i] = i;
+    }
+    for (int i = p->order_len - 1; i > 0; i--) {
+        int j = (int)(esp_random() % (uint32_t)(i + 1));
+        int t = p->order[i];
+        p->order[i] = p->order[j];
+        p->order[j] = t;
+    }
+    p->order_pos = 0;
+}
+
+static void switch_character(player_t *p, int delta)
+{
+    const int n = p->lib->n_chars;
+    if (n <= 0) {
+        return;
+    }
+    p->char_idx = (p->char_idx + delta + n) % n;
+    p->groups = 0;
+    shuffle_actions(p);
+    ESP_LOGI(TAG, "switch to character [%d] %s", p->char_idx, p->lib->chars[p->char_idx].name);
+    display_fill(BG_COLOR);
+}
+
+/* ---------------- 播放一个动作 ---------------- */
+/** @return true 表示正常播完；false 表示被按键打断 */
+static bool play_action(player_t *p, const char *path)
+{
+    if (!load_clip(path)) {
+        /* 坏文件：跳过（由上层换下一个动作） */
+        vTaskDelay(pdMS_TO_TICKS(200));
+        return true;
+    }
+
+    const int frames = p->info.frame_count;
+    if (frames <= 0) {
+        unload_clip();
+        return true;
+    }
+
+    const int loops = (ACTION_LOOPS > 0) ? ACTION_LOOPS : 1;
+    int done_loops = 0;
+    int frame = 0;
+    bool interrupted = false;
+
+    TickType_t last = xTaskGetTickCount();
+    const TickType_t period = pdMS_TO_TICKS(PLAYER_FRAME_MS > 0 ? PLAYER_FRAME_MS : 33);
+
+    for (;;) {
+        const size_t pixels = (size_t)p->info.width * p->info.height;
+        if (p->has_key) {
+            if (esp_efc_dec_frame_with_alpha(p->dec, frame, p->fb) == ESP_EFC_OK) {
+                const uint16_t *color = (const uint16_t *)p->fb;
+                const uint8_t *alpha = p->fb + pixels * 2;
+                for (size_t i = 0; i < pixels; i++) {
+                    p->out[i] = display_color_fix(alpha[i] ? color[i] : BG_COLOR);
+                }
+                display_draw_bitmap(p->x, p->y, p->info.width, p->info.height, p->out);
+            }
+        } else {
+            if (esp_efc_dec_frame(p->dec, frame, (uint16_t *)p->fb) == ESP_EFC_OK) {
+                const uint16_t *color = (const uint16_t *)p->fb;
+                for (size_t i = 0; i < pixels; i++) {
+                    p->out[i] = display_color_fix(color[i]);
+                }
+                display_draw_bitmap(p->x, p->y, p->info.width, p->info.height, p->out);
+            }
+        }
+
+        btn_event_t ev = button_event();
+        if (ev == BTN_SHORT) {
+            interrupted = true;
+            break;
+        }
+        if (ev == BTN_LONG) {
+            s_backlight_on = !s_backlight_on;
+            /* 开机亮度配成 0 时，长按开启用 100%，避免"开了还是黑" */
+            const uint8_t on_pct = (LCD_BACKLIGHT_PERCENT > 0) ? LCD_BACKLIGHT_PERCENT : 100;
+            display_set_backlight(s_backlight_on ? on_pct : 0);
+            ESP_LOGI(TAG, "backlight %s", s_backlight_on ? "on" : "off");
+        }
+
+        frame++;
+        if (frame >= frames) {
+            frame = 0;
+            if (++done_loops >= loops) {
+                break;
+            }
+        }
+        vTaskDelayUntil(&last, period);
+    }
+
+    unload_clip();
+    return !interrupted;
+}
+
+/* ---------------- 主循环 ---------------- */
+void player_show_no_data(void)
+{
+    display_fill(BG_COLOR);
+    display_draw_text_center(LCD_V_RES / 2 - 24, "No Data", 0xFFFF, BG_COLOR, 4);
+    ESP_LOGW(TAG, "no .efc found on SD");
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+}
+
+void player_run(library_t *lib)
+{
+    if (!lib || lib->n_chars <= 0) {
+        player_show_no_data();
+        return;
+    }
+
+    memset(&s_p, 0, sizeof(s_p));
+    s_p.lib = lib;
+    s_p.char_idx = 0;
+    button_init();
+    shuffle_actions(&s_p);
+
+    ESP_LOGI(TAG, "playing character [0] %s", lib->chars[0].name);
+
+    for (;;) {
+        const lib_char_t *c = &lib->chars[s_p.char_idx];
+        if (c->n_actions <= 0) {
+            switch_character(&s_p, +1);
+            continue;
+        }
+        if (s_p.order_pos >= s_p.order_len) {
+            s_p.order_pos = 0;
+            shuffle_actions(&s_p);
+            s_p.groups++;
+            if (lib->n_chars > 1 && s_p.groups >= GROUPS_PER_CHAR) {
+                switch_character(&s_p, +1);
+                continue;
+            }
+        }
+
+        const int act_idx = s_p.order[s_p.order_pos];
+        const lib_action_t *act = &c->actions[act_idx];
+        ESP_LOGI(TAG, "action [%d/%d] %s", s_p.order_pos + 1, s_p.order_len, act->action);
+
+        bool finished = play_action(&s_p, act->path);
+        if (!finished) {
+            /* 按键打断：立刻换下一个角色 */
+            switch_character(&s_p, +1);
+            continue;
+        }
+        s_p.order_pos++;
+    }
+}

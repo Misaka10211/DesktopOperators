@@ -1,0 +1,196 @@
+# ESP32-S3 EFC 播放器（ESP-IDF）
+
+ESP32-S3 N16R8 + 1.3" ST7789（240×240）+ SPI microSD。
+上电选模式：**显示模式**（循环播放 SD 卡里的 `.efc`）或 **USB 模式**（把 SD 卡暴露成 U 盘）。
+
+当前实现范围：USB/显示模式切换 + 单个角色单个动作的循环播放，另外把「多动作轮换 / 多角色切换 / 按键切角色」的状态机也一并写好了（只有 1 个角色 1 个动作时会自然退化成循环播放）。
+
+---
+
+## 1. 接线
+
+| 模块 | 丝印 | GPIO | 对应宏 | 说明 |
+| --- | --- | ---: | --- | --- |
+| 7 针 TFT | SCL | 12 | `LCD_PIN_SCL` | SPI2（FSPI）SCK |
+| | SDA | 11 | `LCD_PIN_SDA` | SPI2 MOSI |
+| | RES | 14 | `LCD_PIN_RES` | 复位 |
+| | DC | 13 | `LCD_PIN_DC` | 数据/命令 |
+| | BLK | 21 | `LCD_PIN_BLK` | LEDC PWM 调光，默认 100% |
+| | VCC / GND | 3V3 / GND | — | |
+| | （无 CS） | — | `LCD_PIN_CS = -1` | 7 针模块内部 CS 已接地 |
+| microSD | SCK | 7 | `SD_PIN_SCLK` | SPI3（HSPI），独立总线 |
+| | MOSI | 6 | `SD_PIN_MOSI` | |
+| | MISO | 5 | `SD_PIN_MISO` | 必须接 |
+| | CS | 4 | `SD_PIN_CS` | 必须接 |
+| 按键 | — | 1 | `PIN_BUTTON` | 一端 GPIO1，一端 GND；内部上拉。**不用 GPIO0**（strapping，上电按住会进下载模式） |
+
+> 屏和 SD 在两套 SPI 总线上，互不干扰。
+
+### ⚠️ 这块 1.3" ST7789 的实测参数（踩过的坑）
+
+用卖家提供的 Arduino 库（`Arduino-ST7789-Library`）在同一接线下交叉验证后，定下来这几条：
+
+| 参数 | 值 | 原因 |
+| --- | --- | --- |
+| `LCD_SPI_MODE` | **3** | 这块屏在 IDF 下只有 mode 3 能出图；mode 0 / mode 2 全黑（虽然卖家库用软件 SPI 逐位翻转相当于 mode 0，但 IDF 的 SPI 外设行为不同） |
+| 像素字节序 | **需要交换高低字节** | ST7789 要求高字节先发，ESP32 是小端。代码里由 `display_color_fix()` 做 `(c >> 8) \| (c << 8)`；不做的话表现为红变蓝、绿变品红、蓝变绿 |
+| `LCD_USE_INVERT` | **1**（发 INVON） | 与卖家库一致 |
+| `LCD_PCLK_HZ` | 24 MHz | 实测 1–30 MHz 可用，40 MHz 黑屏 |
+| `LCD_MIRROR_Y` | 1 | 配合**分光棱镜**观察，画面上下颠倒；X 为左右镜像 |
+
+> 如果换了同型号但不同批次的模块出现颜色/方向异常，优先调这三个：`LCD_SPI_MODE`、`display_color_fix()` 是否启用、`LCD_MIRROR_X/Y`。
+>
+> `board_config.h` 里有**编译期断言**：任何引脚落到 GPIO33..37（N16R8 的八线 PSRAM/Flash）或 GPIO19/20（USB D-/D+），编译直接失败；同一总线内信号重复也会失败。跨总线的重复在启动时由 `pins_check()` 打日志。
+> 若屏显示错位/被裁，把 `board_config.h` 的 `LCD_Y_GAP` 改成 `80`（部分 240×240 模块的 GRAM 从第 80 行开始）。
+> 颜色反相就把 `LCD_USE_INVERT` 置 0。
+
+---
+
+## 2. SD 卡放什么
+
+**目录形式（推荐）**
+
+```
+/sdcard/
+├─ 拉普兰德/
+│   ├─ idle.efc
+│   └─ walk.efc
+├─ 德克萨斯/
+│   └─ idle.efc
+├─ 说明书.pdf          ← 自动忽略
+```
+
+**平铺形式**（也可以，用双下划线分隔）
+
+```
+/sdcard/拉普兰德__idle.efc
+/sdcard/德克萨斯__walk.efc
+```
+
+规则：
+
+- 只认 `.efc`，其它扩展名（`.pdf`、`.txt`…）全部忽略并打日志；
+- 没有 `.efc` 的子目录整目录忽略；
+- 双下划线 `__` 之后的才是动作名，所以角色名里可以有 `-`、空格、中文；
+- 上限：16 个角色 × 每个 16 个动作（`library.h` 里可改）。
+
+### ⚠️ 卡必须是 FAT32
+
+显示模式用 FATFS 读文件，**ESP-IDF 的 FATFS 不支持 exFAT**。16 GB 卡如果被 Windows 格式化成 exFAT，会直接显示 **No SD**。请用 FAT32 格式化（或用 SD Card Formatter）。
+
+（USB 模式是裸扇区透传，任何文件系统都能被电脑识别——所以"卡是 exFAT 读不了"这种情况，你还能用 USB 模式把卡拿出来重新格式化。）
+
+---
+
+## 3. 编译 / 烧录
+
+> **IDF 版本**：本工程在 **v5.5.6** 和 **v6.1.1** 上都验证过能编译。
+> `esp_tinyusb` 由组件管理器按 IDF 版本自动选（5.x→1.7.6~2，6.x→3.0.1），
+> `usb_mode.c` 里用 `__has_include` 同时兼容两代 MSC API。
+
+### 用 VSCode 的 ESP-IDF 插件
+
+1. 打开文件夹 `G:\EmbeddedSystem\esp32_efc_player`；
+2. 选目标 **esp32s3**，选串口；
+3. 点「Build」。首次配置会：
+   - 应用 `sdkconfig.defaults`（16 MB flash、OPI PSRAM、MSC 打开）；
+   - 通过组件管理器拉取 `espressif/esp_tinyusb`（需要联网一次）。
+
+### 命令行（工作区自带 IDF v5.5.6）
+
+```bat
+cd G:\EmbeddedSystem\esp32_efc_player
+build.cmd set-target esp32s3
+build.cmd build
+build.cmd -p COMx flash monitor
+```
+
+`build.cmd` 只是 `env.cmd` + 打开组件管理器 + 把组件缓存指向工作区（默认的 `%LOCALAPPDATA%\Espressif` 在这台机器上建不出来），并且用 `-B build-5.5`，**不会碰插件的 `build\`**。
+
+### ⚠️ 不要在两套 IDF 之间来回切
+
+`build\`、`dependencies.lock`、`managed_components\` 都是**跟着 IDF 版本走**的：
+
+- VSCode（v6.1.1）→ `esp_tinyusb 3.0.1`
+- 命令行 5.5.6 → `esp_tinyusb 1.7.6~2`
+
+混用会报看起来毫不相干的错，比如：
+
+```
+__main__.py: error: argument --interface_version: invalid choice: 5 (choose from 0, 1, 2, 3, 4)
+```
+
+这是因为旧 `build/` 里缓存了 5.5.6 的 python（组件管理器 2.5.2 只到接口版本 4），而 IDF 6.1.1 要用 5。
+换 IDF 前先清干净：
+
+```bat
+rmdir /s /q build
+rmdir /s /q managed_components
+del dependencies.lock sdkconfig
+```
+
+当前编译结果：**382 KB** 固件，app 分区 3 MB，余量充足。
+
+---
+
+## 4. 模式选择（重要）
+
+上电后 **500 ms 内持续按住 GPIO1** → USB 模式；否则进入显示模式。
+
+按键用的是 **GPIO1**（不是 GPIO0）：GPIO0 是 ESP32-S3 的 strapping 脚，上电瞬间按住会让芯片进 UART 下载模式、固件根本不跑。GPIO1 没有这个限制，所以**按住再上电**也能可靠进 USB 模式，不需要卡 0.5 秒窗口。
+
+进 USB 模式后串口会打印 `-> USB MSC mode`，屏幕背光关闭，电脑上出现一个 U 盘。
+
+USB 模式下：屏幕背光关闭，SD 卡以 MSC 设备出现在电脑上（拔插即可读写），**不挂载 FAT**，所以 exFAT 也能读写。
+
+---
+
+## 5. 播放逻辑
+
+| 行为 | 实现 |
+| --- | --- |
+| 单个动作循环 | 一个 `.efc` 播完一遍（`ACTION_LOOPS=1`）后再次抽动作；只有一个动作时就一直循环 |
+| 动作随机不重复 | 每轮把动作索引洗牌，依次取用；取完算一组，下一组重新洗牌 |
+| 换角色 | 播满 `GROUPS_PER_CHAR`（默认 2）组后切下一个角色 |
+| 按键切角色 | 播放中按一下 GPIO1，立刻清屏并切到下一个角色（只有 1 个角色时重播当前角色） |
+| 没有素材 | 屏幕居中显示 **No Data** |
+| 没有卡 | 屏幕居中显示 **No SD** |
+
+显示位置：**水平居中、底边贴屏幕底部**（沿用之前的约定）。片段尺寸大于屏幕时会被拒绝并打日志。
+
+`.efc` 不存帧率，播放间隔固定 `PLAYER_FRAME_MS = 67`（≈15 fps），在 `board_config.h` 里改。
+
+---
+
+## 6. 代码结构
+
+```
+main/
+├─ board_config.h   引脚 / 播放参数 / 命名规则
+├─ app_main.c       上电选模式，显示模式流程
+├─ display.c/.h     ST7789(esp_lcd) + LEDC 背光 + 5x8 点阵字库
+├─ sd_card.c/.h     sdspi：挂载 FAT（显示模式）/ 只初始化（USB 模式）
+├─ library.c/.h     扫描 SD，建立角色→动作索引
+├─ player.c/.h      EFC 解码 + 动作/角色状态机 + 按键
+└─ usb_mode.c/.h    TinyUSB MSC（裸扇区透传）
+components/esp_efc_codec/   官方解码器（预编译 .a）
+```
+
+解码流程（和之前 Arduino 版一致）：
+
+1. 整个 `.efc` 读进 PSRAM；
+2. `esp_efc_dec_open()`；
+3. 有透明色键就用 `esp_efc_dec_frame_with_alpha()`（RGB565A8），把 alpha=0 的像素就地填背景色，再整块推屏；
+4. 无键直接 `esp_efc_dec_frame()` 推屏。
+
+内存：180×180 有键 ≈ 97 KB（PSRAM），无键 ≈ 63 KB。
+
+---
+
+## 7. 已知限制 / 下一步
+
+- **只验证到编译级**（本机没有板子）：烧录后请看串口日志，`[lib] found N character(s)` 和 `[player] clip ...` 能打出来说明链路正常。
+- 时间显示（长按 3 秒开关）按你的要求**这版没做**，字库已经预留了 `0-9` 和 `:`。
+- 动作时长只有"播一遍"，还没做 `T0` 超时切下一个动作；需要的话在 `player.c` 里加一个时间上限判断即可。
+- 目前换角色时是瞬间清屏重画，没做过渡动效。
+- 如果 SD 读卡不稳，把 `SD_SPI_FREQ_KHZ` 从 20000 降到 10000。

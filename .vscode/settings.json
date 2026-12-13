@@ -1,0 +1,13 @@
+{
+    // 这个工程用 ESP-IDF v6.1.1（C:\esp\v6.1.1\esp-idf，由 EIM 安装）
+    // 烧录方式：UART（esptool 走串口），不要选 JTAG/DFU
+    "idf.flashType": "UART",
+    // 先低速率烧通一版，稳定后可改 460800
+    "idf.flashBaudRate": "115200",
+    "idf.monitorBaudRate": "115200",
+    // 端口自动检测；也可手动填成 "COM3"
+    "idf.port": "COM19",
+    // 显示底部状态栏（目标/端口/构建/烧录按钮）
+    "idf.enableStatusBar": true,
+    "idf.currentSetup": "C:\\esp\\v6.1.1\\esp-idf"
+}

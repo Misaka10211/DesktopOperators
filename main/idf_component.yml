@@ -1,0 +1,6 @@
+﻿dependencies:
+  # 组件管理器按当前 IDF 版本自动挑：
+  #   IDF 5.x  -> esp_tinyusb 1.7.6~2（头文件 tusb_msc_storage.h）
+  #   IDF 6.x  -> esp_tinyusb 3.0.1  （头文件 tinyusb_msc.h）
+  # usb_mode.c 里用 __has_include 做了两套 API 的兼容，所以两个都能编。
+  espressif/esp_tinyusb: ">=1.4.0"
