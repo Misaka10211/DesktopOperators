@@ -8,6 +8,8 @@
  * UART 下载模式（固件根本不跑）。GPIO1 没有这个限制，所以「按住再上电」也能
  * 可靠地进 USB 模式。
  */
+#include <string.h>
+#include <strings.h>
 #include "board_config.h"
 #include "display.h"
 #include "library.h"
@@ -58,6 +60,8 @@ static void pins_check(void)
         ESP_LOGI(TAG, "pins: LCD=%d/%d/%d/%d/%d  SD=%d/%d/%d/%d  BTN=%d",
                  LCD_PIN_SCLK, LCD_PIN_MOSI, LCD_PIN_RST, LCD_PIN_DC, LCD_PIN_BL,
                  SD_PIN_SCLK, SD_PIN_MOSI, SD_PIN_MISO, SD_PIN_CS, PIN_BUTTON);
+        ESP_LOGI(TAG, "display flip: X=%d Y=%d mirror(X=%d Y=%d) walk=%dpx",
+                 LCD_FLIP_X, LCD_FLIP_Y, LCD_MIRROR_X, LCD_MIRROR_Y, WALK_SPEED_PX);
     }
 }
 
@@ -137,27 +141,32 @@ void app_main(void)
     }
     library_dump(&lib);
 
-    /* 行走模式：SD 根目录有 Move.efc 就先进去，短按按键退回普通播放 */
-    {
-        FILE *mf = fopen(WALK_EFC_PATH, "rb");
-        bool has_move = (mf != NULL);
-        if (mf) {
-            fclose(mf);
-        }
-        if (has_move) {
-            if (player_run_walk()) {
-                ESP_LOGI(TAG, "walk mode exited -> normal playback");
-                library_scan(&lib);
-                library_dump(&lib);
+    /* 测试模式：只跑行走（<角色>/Move.efc），位移 2px/帧。
+     * 从库索引里找第一个带 "Move" 动作的角色。 */
+    const char *walk_path = NULL;
+    for (int i = 0; i < lib.n_chars && !walk_path; i++) {
+        for (int j = 0; j < lib.chars[i].n_actions; j++) {
+            if (strcasecmp(lib.chars[i].actions[j].action, WALK_ACTION_NAME) == 0) {
+                walk_path = lib.chars[i].actions[j].path;
+                ESP_LOGI(TAG, "walk mode: char '%s' action %s -> %s",
+                         lib.chars[i].name, lib.chars[i].actions[j].action, walk_path);
+                break;
             }
         }
     }
-
-    if (lib.n_chars == 0) {
-        player_show_no_data();
+    if (!walk_path) {
+        ESP_LOGE(TAG, "no '%s' action found under any character", WALK_ACTION_NAME);
+        show_text_and_idle("No Move");
     }
 
-    player_run(&lib);
+    for (;;) {
+        if (player_run_walk(walk_path)) {
+            ESP_LOGI(TAG, "walk exited by button -> re-enter walk mode");
+            continue;
+        }
+        ESP_LOGE(TAG, "walk mode: cannot load %s", walk_path);
+        show_text_and_idle("No Move");
+    }
 
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(1000));

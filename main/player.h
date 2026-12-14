@@ -22,14 +22,14 @@ extern "C" {
 void player_run(library_t *lib);
 
 /**
- * @brief 行走模式（/sdcard/Move.efc）
+ * @brief 行走模式（例如 /sdcard/<角色名>/Move.efc）
  *
  * 初始在底部正中，每帧右移 WALK_SPEED_PX 像素；碰到左右边缘时
  * 把精灵像素水平镜像（转身）。短按按键回到普通播放。
  *
  * @return true = 跑过并被按键打断；false = Move.efc 不存在/加载失败
  */
-bool player_run_walk(void);
+bool player_run_walk(const char *path);
 
 /** 只显示 "No Data" 并停住（卡里没有素材时用） */
 void player_show_no_data(void);

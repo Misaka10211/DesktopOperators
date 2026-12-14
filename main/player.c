@@ -448,9 +448,12 @@ static void erase_rect(int x, int y, int w, int h)
  * @return true  = 正常跑过，被按键打断（调用方可以回到普通播放）
  *         false = Move.efc 不存在/加载失败（调用方走普通播放）
  */
-bool player_run_walk(void)
+bool player_run_walk(const char *path)
 {
-    if (!load_clip(WALK_EFC_PATH)) {
+    if (!path || !*path) {
+        return false;
+    }
+    if (!load_clip(path)) {
         return false;
     }
     if (s_p.info.frame_count <= 0) {
@@ -485,8 +488,8 @@ bool player_run_walk(void)
     TickType_t last = xTaskGetTickCount();
     const TickType_t period = pdMS_TO_TICKS(PLAYER_FRAME_MS > 0 ? PLAYER_FRAME_MS : 33);
 
-    ESP_LOGI(TAG, "walk: %dx%d, %d frames, %d px/frame, start (%d,%d)",
-             w, h, frames, step, x, y);
+    ESP_LOGI(TAG, "walk: %s -> %dx%d, %d frames, %d px/frame, start (%d,%d)",
+             path, w, h, frames, step, x, y);
 
     for (;;) {
         const size_t pixels = (size_t)w * h;

@@ -64,8 +64,9 @@
 #define LCD_FLIP_X          1       /* 整幅画面左右翻转 */
 #define LCD_FLIP_Y          1       /* 整幅画面上下翻转 */
 
-/* ---- 行走模式（/sdcard/Move.efc） ---- */
-#define WALK_EFC_PATH       "/sdcard/Move.efc"
+/* ---- 行走模式 ---- */
+/* 素材走正常库结构：/sdcard/<角色名>/Move.efc（动作名固定为 Move） */
+#define WALK_ACTION_NAME    "Move"
 #define WALK_SPEED_PX       2       /* 每个动画帧水平位移 2 像素 */
 
 /* 开机自检：红/绿/蓝全屏 + 背光开合。屏幕确认正常后改成 0。 */
