@@ -350,6 +350,32 @@ void display_selftest(void)
 
     ESP_LOGI(TAG, "selftest: done");
 }
+/* 四角色块测试图（逻辑坐标系）：左上红 / 右上绿 / 左下蓝 / 右下白。
+ * 经过 display_draw_bitmap 的翻转后，物理看到的顺序会不同——用来确认旋转是否生效。 */
+void display_test_pattern(void)
+{
+    static const struct { int x, y; uint16_t color; } q[4] = {
+        {   0,   0, 0xF800 },   /* 左上 红 */
+        { 120,   0, 0x07E0 },   /* 右上 绿 */
+        {   0, 120, 0x001F },   /* 左下 蓝 */
+        { 120, 120, 0xFFFF },   /* 右下 白 */
+    };
+    uint16_t *buf = heap_caps_malloc(120 * 16 * sizeof(uint16_t), MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+    if (!buf) {
+        return;
+    }
+    for (int k = 0; k < 4; k++) {
+        const uint16_t c = display_color_fix(q[k].color);
+        for (size_t i = 0; i < (size_t)120 * 16; i++) {
+            buf[i] = c;
+        }
+        for (int yy = 0; yy < 120; yy += 16) {
+            display_draw_bitmap(q[k].x, q[k].y + yy, 120, 16, buf);
+        }
+    }
+    free(buf);
+}
+
 /* ============================ 文本 ============================ */
 int display_text_width(const char *text, uint8_t scale)
 {

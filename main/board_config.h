@@ -62,7 +62,7 @@
 #define LCD_MIRROR_X        0
 #define LCD_MIRROR_Y        0
 #define LCD_FLIP_X          1       /* 整幅画面左右翻转 */
-#define LCD_FLIP_Y          1       /* 整幅画面上下翻转 */
+#define LCD_FLIP_Y          0       /* 棱镜本身左右镜像，X=1/Y=0 后最终观感才是 180° 旋转 */
 
 /* ---- 行走模式 ---- */
 /* 素材走正常库结构：/sdcard/<角色名>/Move.efc（动作名固定为 Move） */
@@ -71,6 +71,9 @@
 
 /* 开机自检：红/绿/蓝全屏 + 背光开合。屏幕确认正常后改成 0。 */
 #define DISPLAY_SELFTEST    0
+
+/* 开机四角色块测试图：确认 180° 旋转是否真的生效，测完改 0 */
+#define DISPLAY_TEST_PATTERN 0
 
 /* 接线探针：开机依次试 8 组引脚，每组一个纯色。定位完改成 0。 */
 #define DISPLAY_PROBE       0

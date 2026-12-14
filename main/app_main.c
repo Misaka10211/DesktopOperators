@@ -127,6 +127,12 @@ void app_main(void)
     display_selftest();
 #endif
 
+#if DISPLAY_TEST_PATTERN
+    ESP_LOGI(TAG, "test pattern: logical TL=RED TR=GREEN BL=BLUE BR=WHITE (4 s)");
+    display_test_pattern();
+    vTaskDelay(pdMS_TO_TICKS(4000));
+#endif
+
     err = sd_card_mount();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "SD mount failed: %s", sd_card_last_error());

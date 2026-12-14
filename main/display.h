@@ -30,6 +30,7 @@ uint16_t display_color_fix(uint16_t c);
 
 /** 开机自检：红/绿/蓝全屏 + 背光开合，用来确认屏幕链路是否通 */
 void display_selftest(void);
+void display_test_pattern(void);
 
 /** 接线探针：尝试多组引脚，每组显示一个纯色 */
 void display_probe(void);
