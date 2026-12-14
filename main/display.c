@@ -244,6 +244,20 @@ static void flip_rows_inplace(uint16_t *buf, int w, int h)
 }
 #endif
 
+#if LCD_FLIP_X
+static void flip_cols_inplace(uint16_t *buf, int w, int h)
+{
+    for (int r = 0; r < h; r++) {
+        uint16_t *row = buf + (size_t)r * w;
+        for (int i = 0; i < w / 2; i++) {
+            uint16_t tmp = row[i];
+            row[i] = row[w - 1 - i];
+            row[w - 1 - i] = tmp;
+        }
+    }
+}
+#endif
+
 esp_err_t display_draw_bitmap(int x, int y, int w, int h, uint16_t *data)
 {
     if (!s_inited || w <= 0 || h <= 0) {
@@ -255,6 +269,10 @@ esp_err_t display_draw_bitmap(int x, int y, int w, int h, uint16_t *data)
 #if LCD_FLIP_Y
     flip_rows_inplace(data, w, h);
     y = LCD_V_RES - (y + h);
+#endif
+#if LCD_FLIP_X
+    flip_cols_inplace(data, w, h);
+    x = LCD_H_RES - (x + w);
 #endif
     /* 不做裁剪（调用方保证在屏内），直接推 */
     xSemaphoreTake(s_flush_sem, 0);   /* 清掉上一次可能残留的令牌 */

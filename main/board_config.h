@@ -55,12 +55,18 @@
 #define LCD_Y_GAP           0       /* 部分 240x240 模块 GRAM 从第 80 行开始：改成 80 */
 #define LCD_USE_INVERT      1       /* 卖家库 init 里是 INVON */
 
-/* 画面方向（配合分光棱镜安装姿态）
+/* 画面方向（配合分光棱镜/安装姿态）
  * LCD_MIRROR_* 走面板 MADCTL 硬件镜像——这块屏实测会绕 GRAM 边界折行，别用。
- * LCD_FLIP_Y 用软件上下翻转（送屏前整幅行倒序），确定可靠。 */
+ * LCD_FLIP_* 用软件翻转（送屏前整幅行/列倒序），确定可靠。
+ * X+Y 同时开 = 整幅画面旋转 180°，代码里的顶/底/左/右都按旋转后的来。 */
 #define LCD_MIRROR_X        0
 #define LCD_MIRROR_Y        0
+#define LCD_FLIP_X          1       /* 整幅画面左右翻转 */
 #define LCD_FLIP_Y          1       /* 整幅画面上下翻转 */
+
+/* ---- 行走模式（/sdcard/Move.efc） ---- */
+#define WALK_EFC_PATH       "/sdcard/Move.efc"
+#define WALK_SPEED_PX       2       /* 每个动画帧水平位移 2 像素 */
 
 /* 开机自检：红/绿/蓝全屏 + 背光开合。屏幕确认正常后改成 0。 */
 #define DISPLAY_SELFTEST    0

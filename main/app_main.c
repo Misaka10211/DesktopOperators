@@ -137,6 +137,22 @@ void app_main(void)
     }
     library_dump(&lib);
 
+    /* 行走模式：SD 根目录有 Move.efc 就先进去，短按按键退回普通播放 */
+    {
+        FILE *mf = fopen(WALK_EFC_PATH, "rb");
+        bool has_move = (mf != NULL);
+        if (mf) {
+            fclose(mf);
+        }
+        if (has_move) {
+            if (player_run_walk()) {
+                ESP_LOGI(TAG, "walk mode exited -> normal playback");
+                library_scan(&lib);
+                library_dump(&lib);
+            }
+        }
+    }
+
     if (lib.n_chars == 0) {
         player_show_no_data();
     }

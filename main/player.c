@@ -80,6 +80,16 @@ typedef enum {
 
 #define BTN_LONG_US  (800 * 1000)
 
+/** 长按：开关背光（短按另作他用） */
+static void toggle_backlight(void)
+{
+    s_backlight_on = !s_backlight_on;
+    /* 开机亮度配成 0 时，长按开启用 100%，避免"开了还是黑" */
+    const uint8_t on_pct = (LCD_BACKLIGHT_PERCENT > 0) ? LCD_BACKLIGHT_PERCENT : 100;
+    display_set_backlight(s_backlight_on ? on_pct : 0);
+    ESP_LOGI(TAG, "backlight %s", s_backlight_on ? "on" : "off");
+}
+
 static int64_t s_btn_press_us;
 static bool    s_btn_long_fired;
 
@@ -370,11 +380,7 @@ static bool play_action(player_t *p, const char *path)
             break;
         }
         if (ev == BTN_LONG) {
-            s_backlight_on = !s_backlight_on;
-            /* 开机亮度配成 0 时，长按开启用 100%，避免"开了还是黑" */
-            const uint8_t on_pct = (LCD_BACKLIGHT_PERCENT > 0) ? LCD_BACKLIGHT_PERCENT : 100;
-            display_set_backlight(s_backlight_on ? on_pct : 0);
-            ESP_LOGI(TAG, "backlight %s", s_backlight_on ? "on" : "off");
+            toggle_backlight();
         }
 
         frame++;
@@ -389,6 +395,176 @@ static bool play_action(player_t *p, const char *path)
 
     unload_clip();
     return !interrupted;
+}
+
+/* ---------------- 行走模式 ---------------- */
+/* 素材：/sdcard/Move.efc（透明底 GIF 转的 EFC，角色原地行走）
+ * 规则：
+ *  - 初始在屏幕底部正中（底部对齐）
+ *  - 每帧右移 WALK_SPEED_PX 像素，动画帧同步推进
+ *  - 右边缘碰到屏幕右边 -> 把精灵像素水平镜像（转身），向左走
+ *  - 左边缘碰到屏幕左边 -> 再次镜像，向右走
+ */
+
+/** 精灵像素按行左右翻转（沿垂直中心轴的 X 轴镜像） */
+static void mirror_sprite(uint16_t *buf, int w, int h)
+{
+    for (int r = 0; r < h; r++) {
+        uint16_t *row = buf + (size_t)r * w;
+        for (int i = 0; i < w / 2; i++) {
+            uint16_t tmp = row[i];
+            row[i] = row[w - 1 - i];
+            row[w - 1 - i] = tmp;
+        }
+    }
+}
+
+/** 用背景色擦掉一块矩形（精灵移动后露出的那条窄缝） */
+static void erase_rect(int x, int y, int w, int h)
+{
+    if (w <= 0 || h <= 0) {
+        return;
+    }
+    const int rows = 16;
+    uint16_t *buf = heap_caps_malloc((size_t)w * rows * sizeof(uint16_t),
+                                     MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+    if (!buf) {
+        return;
+    }
+    const uint16_t bg = display_color_fix(BG_COLOR);
+    for (size_t i = 0; i < (size_t)w * rows; i++) {
+        buf[i] = bg;
+    }
+    for (int yy = 0; yy < h; yy += rows) {
+        int n = (h - yy < rows) ? (h - yy) : rows;
+        display_draw_bitmap(x, y + yy, w, n, buf);
+    }
+    free(buf);
+}
+
+/**
+ * @brief 进入行走模式（阻塞）
+ *
+ * @return true  = 正常跑过，被按键打断（调用方可以回到普通播放）
+ *         false = Move.efc 不存在/加载失败（调用方走普通播放）
+ */
+bool player_run_walk(void)
+{
+    if (!load_clip(WALK_EFC_PATH)) {
+        return false;
+    }
+    if (s_p.info.frame_count <= 0) {
+        unload_clip();
+        return false;
+    }
+
+    const int w = s_p.info.width;
+    const int h = s_p.info.height;
+    const int frames = s_p.info.frame_count;
+    const int step = (WALK_SPEED_PX > 0) ? WALK_SPEED_PX : 1;
+    const bool can_move = (w < LCD_H_RES);
+
+    int x = (LCD_H_RES - w) / 2;
+    int y = LCD_V_RES - h;
+    if (x < 0) {
+        x = 0;
+    }
+    if (y < 0) {
+        y = 0;
+    }
+    s_p.x = (int16_t)x;
+    s_p.y = (int16_t)y;
+
+    int dir = +1;              /* +1 向右，-1 向左 */
+    bool mirrored = false;
+    int frame = 0;
+    int prev_x = x;
+
+    display_fill(BG_COLOR);
+
+    TickType_t last = xTaskGetTickCount();
+    const TickType_t period = pdMS_TO_TICKS(PLAYER_FRAME_MS > 0 ? PLAYER_FRAME_MS : 33);
+
+    ESP_LOGI(TAG, "walk: %dx%d, %d frames, %d px/frame, start (%d,%d)",
+             w, h, frames, step, x, y);
+
+    for (;;) {
+        const size_t pixels = (size_t)w * h;
+        bool decoded = false;
+
+        if (s_p.has_key) {
+            if (esp_efc_dec_frame_with_alpha(s_p.dec, frame, s_p.fb) == ESP_EFC_OK) {
+                const uint16_t *color = (const uint16_t *)s_p.fb;
+                const uint8_t *alpha = s_p.fb + pixels * 2;
+                for (size_t i = 0; i < pixels; i++) {
+                    s_p.out[i] = display_color_fix(alpha[i] ? color[i] : BG_COLOR);
+                }
+                decoded = true;
+            }
+        } else {
+            if (esp_efc_dec_frame(s_p.dec, frame, (uint16_t *)s_p.fb) == ESP_EFC_OK) {
+                const uint16_t *color = (const uint16_t *)s_p.fb;
+                for (size_t i = 0; i < pixels; i++) {
+                    s_p.out[i] = display_color_fix(color[i]);
+                }
+                decoded = true;
+            }
+        }
+
+        if (decoded) {
+            if (mirrored) {
+                mirror_sprite(s_p.out, w, h);
+            }
+            /* 只擦掉上一帧精灵离开后露出的窄缝（精灵矩形本身不透明，
+             * 透明像素已合成成背景色），比整屏重绘快得多。 */
+            if (prev_x < x) {
+                erase_rect(prev_x, y, x - prev_x, h);
+            } else if (prev_x > x) {
+                erase_rect(x + w, y, prev_x - x, h);
+            }
+            display_draw_bitmap(x, y, w, h, s_p.out);
+        }
+
+        /* 移动 + 边界转身 */
+        if (can_move) {
+            int nx = x + dir * step;
+            if (dir > 0 && nx + w >= LCD_H_RES) {
+                nx = LCD_H_RES - w;
+                dir = -1;
+                mirrored = true;
+                ESP_LOGI(TAG, "walk: hit right edge, turn left");
+            } else if (dir < 0 && nx <= 0) {
+                nx = 0;
+                dir = +1;
+                mirrored = false;
+                ESP_LOGI(TAG, "walk: hit left edge, turn right");
+            }
+            prev_x = x;
+            x = nx;
+        } else {
+            prev_x = x;
+        }
+
+        s_p.x = (int16_t)x;
+
+        btn_event_t ev = button_event();
+        if (ev == BTN_SHORT) {
+            ESP_LOGI(TAG, "walk: button -> back to normal playback");
+            break;
+        }
+        if (ev == BTN_LONG) {
+            toggle_backlight();
+        }
+
+        frame++;
+        if (frame >= frames) {
+            frame = 0;
+        }
+        vTaskDelayUntil(&last, period);
+    }
+
+    unload_clip();
+    return true;
 }
 
 /* ---------------- 主循环 ---------------- */
