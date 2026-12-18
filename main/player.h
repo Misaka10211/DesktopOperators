@@ -1,6 +1,6 @@
 /**
  * @file player.h
- * @brief EFC 播放器（含动作轮换 / 角色切换状态机）
+ * @brief EFC 播放器（干员/动作随机抽取状态机 + 行走模式）
  */
 #pragma once
 
@@ -14,25 +14,19 @@ extern "C" {
 /**
  * @brief 启动播放（阻塞，不返回）
  *
- * 规则（按需求）：
- *  - 同一角色：随机抽动作，不重复；全部做完算一组，下一组重新随机
- *  - 播放 GROUPS_PER_CHAR 组后换下一个角色
- *  - 中途按 GPIO1 立刻换下一个角色（只有 1 个角色时重播当前角色）
+ * 规则（正式版）：
+ *  - 干员（SD 卡上含 .efc 的文件夹）不放回随机抽取，抽完一轮再重置
+ *  - 每个干员的动作不放回随机抽取，全部播完算一轮；播满 GROUPS_PER_CHAR 轮换干员
+ *  - 普通动作播放 random(EFC_T_MIN, EFC_T_MAX) 秒，到点后等本轮播完再换下一个
+ *  - Interact 只播一轮就换下一个
+ *  - Move 进入行走模式，经过屏幕中间点第 MOVE_N 次后结束
+ *  - 短按 GPIO1：立刻终止当前素材，抽当前干员的下一个动作
+ *  - 长按 GPIO1（>=3s）：立刻终止当前素材，抽下一个干员
  */
 void player_run(library_t *lib);
 
-/**
- * @brief 行走模式（例如 /sdcard/<角色名>/Move.efc）
- *
- * 初始在底部正中，每帧右移 WALK_SPEED_PX 像素；碰到左右边缘时
- * 把精灵像素水平镜像（转身）。短按按键回到普通播放。
- *
- * @return true = 跑过并被按键打断；false = Move.efc 不存在/加载失败
- */
-bool player_run_walk(const char *path);
-
-/** 只显示 "No Data" 并停住（卡里没有素材时用） */
-void player_show_no_data(void);
+/** 只显示 "No File" 并停住（卡里没有任何 .efc 时用） */
+void player_show_no_file(void);
 
 #ifdef __cplusplus
 }

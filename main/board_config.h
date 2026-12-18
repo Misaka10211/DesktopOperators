@@ -92,12 +92,23 @@
  * 原来规划的是 GPIO0，但 GPIO0 是 strapping 脚——上电按住会进 UART 下载模式，
  * 固件根本不跑。改到 GPIO1 后就没有这个限制：按住再上电也能进 USB 模式。 */
 #define PIN_BUTTON          1
-#define BOOT_MODE_WINDOW_MS 500
+/* 上电立即检测：在这个窗口内 GPIO1 为低（按住）就进 USB 模式。
+ * 只做几十毫秒消抖，不再长时间等待。 */
+#define BOOT_BTN_DEBOUNCE_MS 30
 
 /* ================= 播放参数 ================= */
 #define PLAYER_FRAME_MS     67      /* .efc 不存帧率：默认 15 fps */
-#define ACTION_LOOPS        1       /* 一个动作播放几个完整循环后换动作 */
-#define GROUPS_PER_CHAR     2       /* 同一角色播放几组后换角色 */
+#define GROUPS_PER_CHAR     2       /* 同一干员的动作全部播完 2 轮后换干员 */
+
+/* 普通动作（除 Move / Interact）每次播放时长：random(EFC_T_MIN, EFC_T_MAX) 秒，
+ * 时间到后等本轮 EFC 播完再换下一个动作。 */
+#define EFC_T_MIN           15
+#define EFC_T_MAX           20
+
+/* Move.efc 行走：经过屏幕中间点第 MOVE_N 次时结束（从中间出发算第 1 次）。 */
+#define MOVE_N              5       /* Move.efc 为 93px 宽时约 20s（每 ~5s 经过一次中心） */
+/* 精灵宽度 >= 屏幕宽度时不会移动（不经过中间点），用时间兜底结束 */
+#define MOVE_FALLBACK_MS    20000
 
 #define PLAYER_TASK_STACK   8192
 #define PLAYER_TASK_PRIO    5

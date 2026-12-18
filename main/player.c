@@ -27,11 +27,16 @@ typedef struct {
     library_t *lib;
     int        char_idx;
 
-    /* 当前角色的动作顺序（0..n-1 的一个排列） */
+    /* 干员候选池：不放回抽取 */
+    int op_order[LIB_MAX_CHARS];
+    int op_len;
+    int op_pos;
+
+    /* 当前干员的动作顺序（0..n-1 的一个排列） */
     int order[LIB_MAX_ACTIONS];
     int order_len;
     int order_pos;
-    int groups;
+    int rounds;     /* 当前干员已完成的动作轮数 */
 
     /* 当前片段 */
     uint8_t            *blob;
@@ -47,7 +52,6 @@ typedef struct {
 } player_t;
 
 static player_t s_p;
-static bool     s_backlight_on = true;
 
 /* ---------------- 按键 ---------------- */
 static int     s_btn_last = 1;
@@ -74,21 +78,13 @@ static void button_init(void)
 /* 按键事件 */
 typedef enum {
     BTN_NONE = 0,
-    BTN_SHORT,     /* 短按：切换角色 */
-    BTN_LONG,      /* 长按（>=800ms）：开关背光 */
+    BTN_SHORT,     /* 短按：当前干员的下一个动作 */
+    BTN_LONG,      /* 长按（>=3s）：下一个干员 */
 } btn_event_t;
 
-#define BTN_LONG_US  (800 * 1000)
+#define BTN_LONG_US  (3000 * 1000)   /* 长按 3 秒：换下一个干员 */
 
-/** 长按：开关背光（短按另作他用） */
-static void toggle_backlight(void)
-{
-    s_backlight_on = !s_backlight_on;
-    /* 开机亮度配成 0 时，长按开启用 100%，避免"开了还是黑" */
-    const uint8_t on_pct = (LCD_BACKLIGHT_PERCENT > 0) ? LCD_BACKLIGHT_PERCENT : 100;
-    display_set_backlight(s_backlight_on ? on_pct : 0);
-    ESP_LOGI(TAG, "backlight %s", s_backlight_on ? "on" : "off");
-}
+
 
 static int64_t s_btn_press_us;
 static bool    s_btn_long_fired;
@@ -316,40 +312,91 @@ static void shuffle_actions(player_t *p)
     p->order_pos = 0;
 }
 
-static void switch_character(player_t *p, int delta)
+/* ---------------- 干员顺序（不放回随机） ---------------- */
+static void shuffle_ops(player_t *p)
+{
+    const int n = p->lib->n_chars;
+    p->op_len = n;
+    for (int i = 0; i < n; i++) {
+        p->op_order[i] = i;
+    }
+    for (int i = n - 1; i > 0; i--) {
+        int j = (int)(esp_random() % (uint32_t)(i + 1));
+        int t = p->op_order[i];
+        p->op_order[i] = p->op_order[j];
+        p->op_order[j] = t;
+    }
+    p->op_pos = 0;
+}
+
+/** 按不放回规则取下一个干员；候选池抽空后自动重置 */
+static void next_operator(player_t *p)
 {
     const int n = p->lib->n_chars;
     if (n <= 0) {
         return;
     }
-    p->char_idx = (p->char_idx + delta + n) % n;
-    p->groups = 0;
-    shuffle_actions(p);
-    ESP_LOGI(TAG, "switch to character [%d] %s", p->char_idx, p->lib->chars[p->char_idx].name);
+    if (n == 1) {
+        p->char_idx = 0;               /* 只有一个干员：一直播它 */
+    } else {
+        if (p->op_len != n || p->op_pos >= p->op_len) {
+            shuffle_ops(p);
+        }
+        p->char_idx = p->op_order[p->op_pos++];
+    }
+    p->rounds = 0;
+    shuffle_actions(p);                /* 新干员，动作池重置 */
     display_fill(BG_COLOR);
+    ESP_LOGI(TAG, "operator [%d/%d] %s", p->op_pos, p->op_len,
+             p->lib->chars[p->char_idx].name);
 }
 
 /* ---------------- 播放一个动作 ---------------- */
-/** @return true 表示正常播完；false 表示被按键打断 */
-static bool play_action(player_t *p, const char *path)
+typedef enum {
+    PLAY_DONE = 0,    /* 正常播完 */
+    PLAY_SHORT,       /* 短按：切当前干员的下一个动作 */
+    PLAY_LONG,        /* 长按（>=3s）：切下一个干员 */
+} play_result_t;
+
+static play_result_t play_move(player_t *p, const char *path);   /* 见下 */
+
+/**
+ * 普通动作：
+ *  - Move     → 行走模式（play_move）
+ *  - Interact → 只播一轮，播完立刻抽下一个
+ *  - 其它     → 播 random(EFC_T_MIN, EFC_T_MAX) 秒，到点后等本轮播完再抽下一个
+ */
+static play_result_t play_action(player_t *p, const lib_action_t *act)
 {
-    if (!load_clip(path)) {
+    if (strcasecmp(act->action, WALK_ACTION_NAME) == 0) {
+        return play_move(p, act->path);
+    }
+
+    if (!load_clip(act->path)) {
         /* 坏文件：跳过（由上层换下一个动作） */
         vTaskDelay(pdMS_TO_TICKS(200));
-        return true;
+        return PLAY_DONE;
     }
 
     const int frames = p->info.frame_count;
     if (frames <= 0) {
         unload_clip();
-        return true;
+        return PLAY_DONE;
     }
 
-    const int loops = (ACTION_LOOPS > 0) ? ACTION_LOOPS : 1;
-    int done_loops = 0;
-    int frame = 0;
-    bool interrupted = false;
+    const bool interact = (strcasecmp(act->action, "Interact") == 0);
+    int32_t target_ms = 0;
+    if (!interact) {
+        int tmin = EFC_T_MIN, tmax = EFC_T_MAX;
+        if (tmax < tmin) {
+            tmax = tmin;
+        }
+        target_ms = (int32_t)(tmin + (int)(esp_random() % (uint32_t)(tmax - tmin + 1))) * 1000;
+        ESP_LOGI(TAG, "  %s: play %d s", act->action, (int)(target_ms / 1000));
+    }
 
+    int frame = 0;
+    const int64_t start_us = esp_timer_get_time();
     TickType_t last = xTaskGetTickCount();
     const TickType_t period = pdMS_TO_TICKS(PLAYER_FRAME_MS > 0 ? PLAYER_FRAME_MS : 33);
 
@@ -376,25 +423,30 @@ static bool play_action(player_t *p, const char *path)
 
         btn_event_t ev = button_event();
         if (ev == BTN_SHORT) {
-            interrupted = true;
-            break;
+            unload_clip();
+            return PLAY_SHORT;
         }
         if (ev == BTN_LONG) {
-            toggle_backlight();
+            unload_clip();
+            return PLAY_LONG;
         }
 
         frame++;
         if (frame >= frames) {
             frame = 0;
-            if (++done_loops >= loops) {
-                break;
+            if (interact) {
+                break;                       /* Interact：只播一轮 */
+            }
+            const int64_t elapsed_ms = (esp_timer_get_time() - start_us) / 1000;
+            if (elapsed_ms >= target_ms) {
+                break;                       /* 时间到：本轮播完，不再循环 */
             }
         }
         vTaskDelayUntil(&last, period);
     }
 
     unload_clip();
-    return !interrupted;
+    return PLAY_DONE;
 }
 
 /* ---------------- 行走模式 ---------------- */
@@ -443,22 +495,21 @@ static void erase_rect(int x, int y, int w, int h)
 }
 
 /**
- * @brief 进入行走模式（阻塞）
- *
- * @return true  = 正常跑过，被按键打断（调用方可以回到普通播放）
- *         false = Move.efc 不存在/加载失败（调用方走普通播放）
+ * @brief 行走模式（Move.efc）：从底部正中出发，碰边镜像转身；
+ *        经过屏幕中间点第 MOVE_N 次时结束（起始在中间算第 1 次）。
  */
-bool player_run_walk(const char *path)
+static play_result_t play_move(player_t *p, const char *path)
 {
     if (!path || !*path) {
-        return false;
+        return PLAY_DONE;
     }
     if (!load_clip(path)) {
-        return false;
+        vTaskDelay(pdMS_TO_TICKS(200));
+        return PLAY_DONE;
     }
     if (s_p.info.frame_count <= 0) {
         unload_clip();
-        return false;
+        return PLAY_DONE;
     }
 
     const int w = s_p.info.width;
@@ -483,13 +534,19 @@ bool player_run_walk(const char *path)
     int frame = 0;
     int prev_x = x;
 
+    /* 中间点计数：起始就在中间，算第 1 次 */
+    int passes = 1;
+    const int start_sx = x + w / 2;
+    int prev_sx = start_sx;
+
     display_fill(BG_COLOR);
+    const int64_t start_us = esp_timer_get_time();
 
     TickType_t last = xTaskGetTickCount();
     const TickType_t period = pdMS_TO_TICKS(PLAYER_FRAME_MS > 0 ? PLAYER_FRAME_MS : 33);
 
-    ESP_LOGI(TAG, "walk: %s -> %dx%d, %d frames, %d px/frame, start (%d,%d)",
-             path, w, h, frames, step, x, y);
+    ESP_LOGI(TAG, "walk: %s -> %dx%d, %d frames, %d px/frame, passes=%d",
+             path, w, h, frames, step, MOVE_N);
 
     for (;;) {
         const size_t pixels = (size_t)w * h;
@@ -535,28 +592,45 @@ bool player_run_walk(const char *path)
                 nx = LCD_H_RES - w;
                 dir = -1;
                 mirrored = true;
-                ESP_LOGI(TAG, "walk: hit right edge, turn left");
             } else if (dir < 0 && nx <= 0) {
                 nx = 0;
                 dir = +1;
                 mirrored = false;
-                ESP_LOGI(TAG, "walk: hit left edge, turn right");
             }
             prev_x = x;
             x = nx;
+            s_p.x = (int16_t)x;
+
+            /* 精灵中心经过起始中心点就记一次（起始那次已算第 1 次） */
+            const int sx = x + w / 2;
+            if ((prev_sx < start_sx && sx >= start_sx) ||
+                (prev_sx > start_sx && sx <= start_sx)) {
+                passes++;
+                ESP_LOGI(TAG, "walk: pass center #%d", passes);
+            }
+            prev_sx = sx;
+
+            if (passes >= MOVE_N) {
+                ESP_LOGI(TAG, "walk: done (%d passes, %lld ms)", passes,
+                         (long long)((esp_timer_get_time() - start_us) / 1000));
+                break;
+            }
         } else {
             prev_x = x;
+            if ((esp_timer_get_time() - start_us) / 1000 >= MOVE_FALLBACK_MS) {
+                ESP_LOGI(TAG, "walk: width>=screen, fallback timeout");
+                break;
+            }
         }
-
-        s_p.x = (int16_t)x;
 
         btn_event_t ev = button_event();
         if (ev == BTN_SHORT) {
-            ESP_LOGI(TAG, "walk: button -> back to normal playback");
-            break;
+            unload_clip();
+            return PLAY_SHORT;
         }
         if (ev == BTN_LONG) {
-            toggle_backlight();
+            unload_clip();
+            return PLAY_LONG;
         }
 
         frame++;
@@ -567,14 +641,14 @@ bool player_run_walk(const char *path)
     }
 
     unload_clip();
-    return true;
+    return PLAY_DONE;
 }
 
 /* ---------------- 主循环 ---------------- */
-void player_show_no_data(void)
+void player_show_no_file(void)
 {
     display_fill(BG_COLOR);
-    display_draw_text_center(LCD_V_RES / 2 - 24, "No Data", 0xFFFF, BG_COLOR, 4);
+    display_draw_text_center(LCD_V_RES / 2 - 24, "No File", 0xFFFF, BG_COLOR, 4);
     ESP_LOGW(TAG, "no .efc found on SD");
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(1000));
@@ -584,7 +658,7 @@ void player_show_no_data(void)
 void player_run(library_t *lib)
 {
     if (!lib || lib->n_chars <= 0) {
-        player_show_no_data();
+        player_show_no_file();
         return;
     }
 
@@ -592,36 +666,31 @@ void player_run(library_t *lib)
     s_p.lib = lib;
     s_p.char_idx = 0;
     button_init();
-    shuffle_actions(&s_p);
-
-    ESP_LOGI(TAG, "playing character [0] %s", lib->chars[0].name);
+    next_operator(&s_p);          /* 干员池是空的，首次调用会洗牌 */
 
     for (;;) {
         const lib_char_t *c = &lib->chars[s_p.char_idx];
-        if (c->n_actions <= 0) {
-            switch_character(&s_p, +1);
-            continue;
-        }
+
         if (s_p.order_pos >= s_p.order_len) {
-            s_p.order_pos = 0;
-            shuffle_actions(&s_p);
-            s_p.groups++;
-            if (lib->n_chars > 1 && s_p.groups >= GROUPS_PER_CHAR) {
-                switch_character(&s_p, +1);
+            /* 这个干员的一轮动作播完了 */
+            s_p.rounds++;
+            if (lib->n_chars > 1 && s_p.rounds >= GROUPS_PER_CHAR) {
+                next_operator(&s_p);   /* 播满 2 轮：换下一个干员 */
                 continue;
             }
+            shuffle_actions(&s_p);     /* 新一轮：动作池重置 */
         }
 
-        const int act_idx = s_p.order[s_p.order_pos];
-        const lib_action_t *act = &c->actions[act_idx];
-        ESP_LOGI(TAG, "action [%d/%d] %s", s_p.order_pos + 1, s_p.order_len, act->action);
+        const lib_action_t *act = &c->actions[s_p.order[s_p.order_pos]];
+        ESP_LOGI(TAG, "action [%d/%d] %s (round %d)",
+                 s_p.order_pos + 1, s_p.order_len, act->action, s_p.rounds + 1);
 
-        bool finished = play_action(&s_p, act->path);
-        if (!finished) {
-            /* 按键打断：立刻换下一个角色 */
-            switch_character(&s_p, +1);
-            continue;
+        play_result_t r = play_action(&s_p, act);
+        if (r == PLAY_LONG) {
+            next_operator(&s_p);       /* 长按：换下一个干员 */
+        } else {
+            /* PLAY_DONE / PLAY_SHORT：都推进到当前干员的下一个动作 */
+            s_p.order_pos++;
         }
-        s_p.order_pos++;
     }
 }

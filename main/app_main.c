@@ -2,7 +2,7 @@
  * @file app_main.c
  * @brief 入口：上电选模式（USB / 显示）后进入对应流程
  *
- * 模式选择：上电后 BOOT_MODE_WINDOW_MS 内持续按住 GPIO1（对 GND）→ USB 模式。
+ * 模式选择：上电立即检测 GPIO1（对 GND），按住 → USB 模式；未按 → 正常播放。
  *
  * 按键放在 GPIO1 而不是 GPIO0：GPIO0 是 strapping 脚，上电瞬间按住会让芯片进入
  * UART 下载模式（固件根本不跑）。GPIO1 没有这个限制，所以「按住再上电」也能
@@ -76,18 +76,19 @@ static bool boot_button_held(void)
     };
     gpio_config(&io);
 
+    /* 上电立即检测：只需几十毫秒消抖。用户在上电前就按住 GPIO1 → USB 模式。 */
     int low = 0;
     int total = 0;
-    const int64_t end = esp_timer_get_time() + (int64_t)BOOT_MODE_WINDOW_MS * 1000;
+    const int64_t end = esp_timer_get_time() + (int64_t)BOOT_BTN_DEBOUNCE_MS * 1000;
     while (esp_timer_get_time() < end) {
         if (gpio_get_level(PIN_BUTTON) == 0) {
             low++;
         }
         total++;
-        vTaskDelay(pdMS_TO_TICKS(10));
+        vTaskDelay(pdMS_TO_TICKS(5));
     }
     const int pct = total ? (low * 100 / total) : 0;
-    ESP_LOGI(TAG, "boot button: %d%% low in %d ms", pct, BOOT_MODE_WINDOW_MS);
+    ESP_LOGI(TAG, "boot button: %d%% low in %d ms", pct, BOOT_BTN_DEBOUNCE_MS);
     return pct >= 70;
 }
 
@@ -143,36 +144,16 @@ void app_main(void)
     err = library_scan(&lib);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "library scan failed: %s", esp_err_to_name(err));
-        show_text_and_idle("No Data");
+        show_text_and_idle("No File");
     }
     library_dump(&lib);
 
-    /* 测试模式：只跑行走（<角色>/Move.efc），位移 2px/帧。
-     * 从库索引里找第一个带 "Move" 动作的角色。 */
-    const char *walk_path = NULL;
-    for (int i = 0; i < lib.n_chars && !walk_path; i++) {
-        for (int j = 0; j < lib.chars[i].n_actions; j++) {
-            if (strcasecmp(lib.chars[i].actions[j].action, WALK_ACTION_NAME) == 0) {
-                walk_path = lib.chars[i].actions[j].path;
-                ESP_LOGI(TAG, "walk mode: char '%s' action %s -> %s",
-                         lib.chars[i].name, lib.chars[i].actions[j].action, walk_path);
-                break;
-            }
-        }
-    }
-    if (!walk_path) {
-        ESP_LOGE(TAG, "no '%s' action found under any character", WALK_ACTION_NAME);
-        show_text_and_idle("No Move");
+    if (lib.n_chars == 0) {
+        /* 整张卡没有任何有效 .efc（含只建了空文件夹/只有说明文件的情况） */
+        player_show_no_file();
     }
 
-    for (;;) {
-        if (player_run_walk(walk_path)) {
-            ESP_LOGI(TAG, "walk exited by button -> re-enter walk mode");
-            continue;
-        }
-        ESP_LOGE(TAG, "walk mode: cannot load %s", walk_path);
-        show_text_and_idle("No Move");
-    }
+    player_run(&lib);
 
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(1000));
