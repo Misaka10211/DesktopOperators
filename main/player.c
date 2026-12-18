@@ -384,6 +384,9 @@ static play_result_t play_action(player_t *p, const lib_action_t *act)
         return PLAY_DONE;
     }
 
+    /* 切换素材前先清屏：不同片段尺寸/位置不同，不清会残留上一张的画面 */
+    display_fill(BG_COLOR);
+
     const bool interact = (strcasecmp(act->action, "Interact") == 0);
     int32_t target_ms = 0;
     if (!interact) {
